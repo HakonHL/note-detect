@@ -19,10 +19,9 @@
 LOG_MODULE_REGISTER(guitar_note_test);
 
 #define OUTPUT_SIZE (12)
-#define LIVE_REPORT_INTERVAL_MS 200
+#define LIVE_REPORT_INTERVAL_MS 100
 
-/* From artifacts/note_cnn_fft/postprocess.json: sigmoid(logit) >= 0.45. */
-#define NOTE_LOGIT_THRESHOLD (-0.20067f)
+#define NOTE_LOGIT_THRESHOLD GUITAR_MODEL_LOGIT_THRESHOLD
 
 static const char *const note_names[OUTPUT_SIZE] = {
 	"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -167,12 +166,16 @@ int main(void)
 
 	LOG_INF("Hello Axon sample");
 	LOG_INF("Initializing Axon NPU");
+	LOG_INF("Model %s; trailing FFT history %u frames", GUITAR_MODEL_NAME, CHROMA_FRAMES);
 
 	__ASSERT(model_guitar_note_cnn.inputs[model_guitar_note_cnn.external_input_ndx]
 				 .dimensions.byte_width == 1,
 		 "Model input data type different than expected");
 	__ASSERT(model_guitar_note_cnn.output_dimensions.byte_width == 4,
 		 "Model output data type different than expected");
+	__ASSERT(model_guitar_note_cnn.inputs[model_guitar_note_cnn.external_input_ndx]
+			 .dimensions.height == CHROMA_FRAMES,
+		 "Model history length does not match the frontend");
 
 	result = nrf_axon_platform_init();
 	if (result != NRF_AXON_RESULT_SUCCESS) {

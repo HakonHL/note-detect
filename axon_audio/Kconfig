@@ -8,6 +8,28 @@ source "Kconfig.zephyr"
 
 menu "Hello Axon"
 
+config GUITAR_EVENT_PITCH
+	bool "Event pitch frontend [EXPERIMENTAL]"
+	default n
+	help
+	  Run the 12-class event model with log-band features and DSP-only proposals.
+	  Boot checks compare the frontend against identical-PCM Python fixtures.
+	  Each classified event prints an "EVT" line on the console for a host MIDI bridge.
+
+config GUITAR_ONSET_THRESHOLD_TENTHS
+	int "DSP onset score threshold in tenths"
+	depends on GUITAR_EVENT_PITCH
+	default 80
+	help
+	  80 matches DETECTOR_THRESHOLD used by the offline reconstruction scripts.
+
+config GUITAR_ONSET_MERGE_MS
+	int "First-wins onset merge gap in milliseconds (0 disables)"
+	depends on GUITAR_EVENT_PITCH
+	default 80
+	help
+	  80 matches MERGE_S used by the offline reconstruction scripts.
+
 config ASYNC_INFERENCE
 	bool "Run inference asynchronously"
 	default y

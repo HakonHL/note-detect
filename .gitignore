@@ -15,11 +15,13 @@ __pycache__/
 /dataset/
 /dataset_notes/
 /dataset_voicings/
+/dataset_real/
 /artifacts/
 /captures/
 /recordings/
 /firmware/
 /chords.zip
+/realchords.zip
 
 # Local credentials and editor state
 .env

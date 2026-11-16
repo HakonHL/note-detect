@@ -37,6 +37,8 @@ def read_manifest(dataset):
                 target[NOTE_NAMES.index(name)] = 1.0
             rows.append({"path": dataset / row["path"], "rel": row["path"],
                          "category": row["category"], "voicing_id": row["voicing_id"],
+                         "split_group": row.get("split_group", row["voicing_id"]),
+                         "split": row.get("split", ""),
                          "label": row["label"], "target": target})
     if not rows:
         raise SystemExit("Dataset manifest is empty")
@@ -58,6 +60,26 @@ def split_groups(rows, fraction, rng):
         for group in groups:
             (held if group in held_groups else keep).extend(by_category[category][group])
     return keep, held
+
+
+def manifest_splits(rows):
+    """Use predefined splits and reject any group that crosses a split boundary."""
+    allowed = {"train", "validation", "test"}
+    group_split = {}
+    for row in rows:
+        split = row["split"]
+        if split not in allowed:
+            raise SystemExit(f"Invalid or missing split {split!r} for {row['rel']}")
+        group = row["split_group"]
+        previous = group_split.setdefault(group, split)
+        if previous != split:
+            raise SystemExit(f"Split-group leakage: {group!r} occurs in {previous} and {split}")
+    result = {split: [row for row in rows if row["split"] == split]
+              for split in ("train", "validation", "test")}
+    empty = [split for split, subset in result.items() if not subset]
+    if empty:
+        raise SystemExit(f"Manifest has no examples for: {', '.join(empty)}")
+    return result["train"], result["validation"], result["test"]
 
 
 def extract(args_tuple):
@@ -213,7 +235,7 @@ def write_axon_yaml(out_dir, test_categories):
 def converter_for_model(model):
     from tensorflow.python.framework.convert_to_constants import convert_variables_to_constants_v2
 
-    @tf.function(input_signature=[tf.TensorSpec([1, 32, 12, 1], tf.float32,
+    @tf.function(input_signature=[tf.TensorSpec([1, *model.input_shape[1:]], tf.float32,
                                                 name="chroma_frames")])
     def infer(features):
         return model(features, training=False)
@@ -229,6 +251,8 @@ def main():
     parser.add_argument("--feature", choices=("cqt", "fft"), default="cqt")
     parser.add_argument("--test-fraction", type=float, default=0.2)
     parser.add_argument("--validation-fraction", type=float, default=0.15)
+    parser.add_argument("--manifest-splits", action="store_true",
+                        help="use train/validation/test and split_group columns in labels.csv")
     parser.add_argument("--frames", type=int, default=32)
     parser.add_argument("--sample-rate", type=int, default=16000)
     parser.add_argument("--arch", choices=("pitch", "gap"), default="pitch",
@@ -253,9 +277,14 @@ def main():
 
     rows = read_manifest(args.dataset)
     rng = np.random.default_rng(args.seed)
-    development, test = split_groups(rows, args.test_fraction, rng)
-    train, validation = split_groups(development, args.validation_fraction, rng)
-    print(f"Voicing-grouped split: {len(train)} train / {len(validation)} validation / "
+    if args.manifest_splits:
+        train, validation, test = manifest_splits(rows)
+        split_method = "predefined split_group assignments"
+    else:
+        development, test = split_groups(rows, args.test_fraction, rng)
+        train, validation = split_groups(development, args.validation_fraction, rng)
+        split_method = "voicing-grouped, stratified by category; none split by clip"
+    print(f"{split_method}: {len(train)} train / {len(validation)} validation / "
           f"{len(test)} test clips")
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -300,9 +329,10 @@ def main():
     np.save(args.out / "class_names.npy", np.asarray(NOTE_NAMES))
     (args.out / "split.json").write_text(json.dumps({
         "seed": args.seed,
-        "split_method": "voicing-grouped, stratified by category; none split by clip",
+        "split_method": split_method,
         **{name: [{"path": row["rel"], "label": row["label"], "category": row["category"],
-                   "voicing_id": row["voicing_id"]} for row in subset]
+               "voicing_id": row["voicing_id"], "split_group": row["split_group"]}
+            for row in subset]
            for name, subset in (("train", train), ("validation", validation), ("test", test))},
     }, indent=2), encoding="utf-8")
 

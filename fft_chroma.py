@@ -26,6 +26,21 @@ BINS = bin_mapping()
 WINDOW = get_window('hann', FFT_SIZE, fftbins=True).astype(np.float32)
 
 
+def causal_chroma(samples):
+    """Return sample end offsets and trailing FFT features on the MCU hop grid."""
+    samples = np.asarray(samples, dtype=np.float32)
+    first_end = ((FFT_SIZE + HOP - 1) // HOP) * HOP
+    ends = np.arange(first_end, len(samples) + 1, HOP)
+    result = np.zeros((len(ends), 12, 1), dtype=np.float32)
+    for index, end in enumerate(ends):
+        magnitude = np.abs(np.fft.rfft(samples[end - FFT_SIZE:end] * WINDOW))
+        chroma = np.bincount(BINS[BINS >= 0], weights=magnitude[BINS >= 0], minlength=12)
+        norm = np.linalg.norm(chroma)
+        if norm:
+            result[index, :, 0] = chroma / norm
+    return ends, result
+
+
 def chroma_frames(samples, frames=32):
     """Return the first centered frames, zero-padding the input at each end."""
     samples = np.asarray(samples, dtype=np.float32)

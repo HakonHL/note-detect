@@ -14,7 +14,7 @@ import numpy as np
 from train_acd_events import band_features, event_window, to_input
 
 
-def build_library(sdk, output):
+def build_library(sdk, output, post_ms=192):
     dsp = sdk / 'modules/lib/cmsis-dsp'
     transforms = ['arm_rfft_fast_f32', 'arm_rfft_fast_init_f32', 'arm_cfft_f32',
                   'arm_cfft_init_f32', 'arm_cfft_radix8_f32', 'arm_bitreversal2']
@@ -22,6 +22,7 @@ def build_library(sdk, output):
     sources += [dsp / f'Source/CommonTables/{name}.c'
                 for name in ('arm_common_tables', 'arm_const_structs')]
     subprocess.run(['gcc', '-shared', '-fPIC', '-O2', '-D__GNUC_PYTHON__',
+                    f'-DPITCH_POST_FRAMES={post_ms // 4}',
                     '-I', str(dsp / 'Include'), '-I', str(dsp / 'PrivateInclude'),
                     '-I', str(sdk / 'modules/hal/cmsis/CMSIS/Core/Include'),
                     'axon_audio/src/pitch_frontend.c', *map(str, sources), '-lm', '-o', str(output)],
@@ -36,6 +37,8 @@ def main():
     parser.add_argument('--out', type=Path, default=Path('artifacts/pitch_frontend_20261110'))
     args = parser.parse_args()
     metadata = json.loads((args.model / 'postprocess.json').read_text())
+    post_ms = int(metadata.get('post_ms', 192))
+    post_frames = post_ms // 4
     scale, zero = metadata['input_quantization']
     zero = int(zero)
     dataset = np.load('captures/all_classes_test_heldout_20261103/test.npz')
@@ -49,7 +52,7 @@ def main():
     fixtures, checks = [], []
     with tempfile.TemporaryDirectory(prefix='guitar-pitch-') as temporary:
         library_path = Path(temporary) / 'frontend.so'
-        build_library(args.sdk, library_path)
+        build_library(args.sdk, library_path, post_ms=post_ms)
         library = ctypes.CDLL(str(library_path))
         float_pointer = np.ctypeslib.ndpointer(dtype=np.float32, flags='C_CONTIGUOUS')
         int8_pointer = np.ctypeslib.ndpointer(dtype=np.int8, flags='C_CONTIGUOUS')
@@ -71,9 +74,9 @@ def main():
                 assert ready == (sample_index % 64 == 0)
                 frame = sample_index // 64
                 if ready and frame in (72, 80, 100, 128):
-                    center = frame - 48
+                    center = frame - post_frames
                     assert library.pitch_frontend_window(center, levels) == 0
-                    expected = event_window(reference, center * .004, post_ms=192)
+                    expected = event_window(reference, center * .004, post_ms=post_ms)
                     actual = np.empty((24, 96), np.int8)
                     library.pitch_frontend_quantize(levels, scale, zero, actual)
                     latest_expected = np.clip(np.rint(to_input(expected[None])[0, :, :, 0] /
@@ -89,7 +92,7 @@ def main():
     lines = ['#ifndef PITCH_FRONTEND_VECTORS_H_', '#define PITCH_FRONTEND_VECTORS_H_',
              f'#define PITCH_INPUT_SCALE {scale:.12g}f', f'#define PITCH_INPUT_ZERO ({int(zero)})',
              f'#define PITCH_LOGIT_THRESHOLD {metadata["int8_logit_threshold"]:.12g}f',
-             '#define PITCH_TEST_CENTER_FRAME 80', '#define PITCH_TEST_SAMPLE_COUNT 8192']
+             f'#define PITCH_TEST_CENTER_FRAME {128 - post_frames}', '#define PITCH_TEST_SAMPLE_COUNT 8192']
     for index, (_, pcm, expected) in enumerate(fixtures):
         for ctype, suffix, values in [('int16_t', 'pcm', pcm), ('int8_t', 'expected', expected.ravel())]:
             lines.append(f'static const {ctype} pitch_test_{suffix}_{index}[] = {{')

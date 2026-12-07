@@ -29,15 +29,17 @@ from train_acd_events import (ACD_V2_NOTES, CHORD_BALANCE_DB, CHORD_GAIN_DB, DET
                               merge_onsets, noise_bed, predict, to_input, train, window_rms)
 
 TEST = Path('captures/all_classes_test_heldout_20261103/test.npz')
+FULL_COVERAGE_TEST = Path('captures/all_classes_test_heldout_full_coverage_20261123/test.npz')
 CHORD_TEST = Path('captures/all_classes_chord_test_random_sets_20261104/test.npz')
 RANDOM_TEST = Path('captures/all_classes_random_note_count_test_v2_20261104/test.npz')
+FULL_COVERAGE_RANDOM_TEST = Path('captures/all_classes_random_note_count_test_full_coverage_20261123/test.npz')
 FIVE_NOTE = Path('captures/five_note_reference_20261028')
 REFERENCE_TRACK = Path('recordings/realchords/pickup_long/referenceTrack.wav')
 NOTES_ROOT = Path('recordings/realchords/pickup_long_notes')
 THRESHOLDS = tuple(np.round(np.arange(.05, .81, .05), 2))
 POSITION_SEED, TEST_SEED, TEST_NOISE_DB = 20261103, 103, -80.
 TEST_MIX = {'single': 240, 'dyad': 360, 'staggered': 240, 'no_pick': 120}
-FEATURES, POST_MS = 'v1', 192
+FEATURES, POST_MS, PRE_MS = 'v1', 192, 96
 CHORD_MIX = {'chord3': 4000, 'chord4': 4000, 'chord_then_note': 1000, 'chord_restrum': 1000, 'chord_ringing': 1000}
 CHORD_TEST_MIX = {'chord3': 300, 'chord4': 300, 'chord_then_note': 150, 'chord_restrum': 150, 'chord_ringing': 100}
 CHORD_TEST_SEED, CHORD_SET_SEED, CHORD_SET_TEST_SHARE = 105, 105, .2
@@ -111,10 +113,10 @@ def reference_track():
 
 def score_five_note(model, threshold, rows, audio, truth):
     onsets = np.array([float(row['onset_s']) for row in rows])
-    predicted = predict(model, audio, onsets, threshold, FEATURES, POST_MS)
+    predicted = predict(model, audio, onsets, threshold, FEATURES, POST_MS, pre_ms=PRE_MS)
     exact = np.all(predicted == truth, axis=1)
     detected = merge_onsets([onset for onset, _ in detect_onsets(audio, DETECTOR_THRESHOLD)])
-    found = predict(model, audio, detected, threshold, FEATURES, POST_MS) if detected else np.zeros((0, 12), bool)
+    found = predict(model, audio, detected, threshold, FEATURES, POST_MS, pre_ms=PRE_MS) if detected else np.zeros((0, 12), bool)
     remaining, hits = list(range(len(detected))), []
     for index, onset in enumerate(onsets):
         near = [j for j in remaining if abs(detected[j] - onset) <= MATCH_S]
@@ -133,7 +135,7 @@ def score_five_note(model, threshold, rows, audio, truth):
                                                               for j in remaining if found[j].any()]}}
 
 
-def split():
+def split(full_coverage=False):
     """(train notes, held-out test notes); review exclusions are applied by load_pool."""
     held_acd = held_out_note_ids()
     five_note_sources = five_note_reference()[3]
@@ -145,17 +147,33 @@ def split():
         options = sorted({(p['string'], p['fret']) for p in picks if p['label'] == pitch_class
                           and p['source'] in ('sustained_full', 'repick_clip')} - acd_positions)
         test_positions.add(options[int(rng.integers(len(options)))])
-    test = [p for p in picks if (p['string'], p['fret']) in test_positions]
-    train_notes = [p for p in picks if (p['string'], p['fret']) not in test_positions
-                   and not (p['source'] == 'acd_note' and Path(p['id'].split('#')[0]).stem in held_acd)]
+    if full_coverage:
+        # Positions whose absolute MIDI pitch exists nowhere else in the pool stay in training; hold out only take p2.
+        other_midis = {OPEN_MIDI[p['string'] - 1] + p['fret'] for p in picks
+                       if (p['string'], p['fret']) not in test_positions}
+        clip_split_positions = {pos for pos in test_positions if OPEN_MIDI[pos[0] - 1] + pos[1] not in other_midis}
+        in_test = lambda p: (((p['string'], p['fret']) in test_positions - clip_split_positions)
+                             or ((p['string'], p['fret']) in clip_split_positions
+                                 and p['id'].rsplit('#', 1)[0].endswith('_p2.wav')))
+        test = [p for p in picks if in_test(p)]
+        train_notes = [p for p in picks if not in_test(p)
+                       and not (p['source'] == 'acd_note' and Path(p['id'].split('#')[0]).stem in held_acd)]
+        assert not ({p['id'].rsplit('#', 1)[0] for p in train_notes} & {p['id'].rsplit('#', 1)[0] for p in test})
+        assert ({OPEN_MIDI[p['string'] - 1] + p['fret'] for p in picks}
+                == {OPEN_MIDI[p['string'] - 1] + p['fret'] for p in train_notes})
+    else:
+        test = [p for p in picks if (p['string'], p['fret']) in test_positions]
+        train_notes = [p for p in picks if (p['string'], p['fret']) not in test_positions
+                       and not (p['source'] == 'acd_note' and Path(p['id'].split('#')[0]).stem in held_acd)]
     assert all(p['source'] in ('sustained_full', 'repick_clip') for p in test)
     return train_notes, test, sorted(test_positions)
 
 
-def build_test():
-    if TEST.exists():
-        raise ValueError(f'Refusing to overwrite {TEST}')
-    _, test, positions = split()
+def build_test(full_coverage=False):
+    target_path = FULL_COVERAGE_TEST if full_coverage else TEST
+    if target_path.exists():
+        raise ValueError(f'Refusing to overwrite {target_path}')
+    train_notes, test, positions = split(full_coverage=full_coverage)
     events.CLASS_BALANCED = True
     rng = np.random.default_rng(TEST_SEED)
     table = events.partner_table(test)
@@ -168,18 +186,22 @@ def build_test():
             audio.append(clip[round((events.EVENT_AT_S - .3) * RATE):])
             labels.append(target)
             kinds.append(kind)
-    TEST.parent.mkdir(parents=True)
-    np.savez_compressed(TEST, audio=np.stack(audio), labels=np.stack(labels), kinds=np.array(kinds))
-    (TEST.parent / 'manifest.json').write_text(json.dumps({
+    target_path.parent.mkdir(parents=True)
+    np.savez_compressed(target_path, audio=np.stack(audio), labels=np.stack(labels), kinds=np.array(kinds))
+    train_pos = {(p['string'], p['fret']) for p in train_notes}
+    (target_path.parent / 'manifest.json').write_text(json.dumps({
+        'split_mode': 'full_coverage' if full_coverage else 'legacy_position_holdout',
         'events': dict(Counter(kinds)), 'seed': TEST_SEED, 'event_at_s': .3,
         'held_out_positions': [{'string': s, 'fret': f, 'note': f'{NOTE_NAMES[(OPEN_MIDI[s - 1] + f) % 12]}'
-                                                               f'{(OPEN_MIDI[s - 1] + f) // 12 - 1}'} for s, f in positions],
+                                                               f'{(OPEN_MIDI[s - 1] + f) // 12 - 1}',
+                                'holdout': 'take_p2_only' if (s, f) in train_pos else 'full_position'}
+                               for s, f in positions],
         'held_out_picks': len(test),
-        'synthesis': 'train_acd_events realistic chords and staggered notes from the held-out positions only; '
+        'synthesis': 'train_acd_events realistic chords and staggered notes from the held-out pool only; '
                      'pitch class drawn uniformly',
         'noise': f'steady hiss, reference half of the noise spectrum, {TEST_NOISE_DB} dBFS',
         'labels': '12 pitch classes C..B: 1 new, 0 absent, -1 note >12 dB quieter (not scored)'}, indent=2))
-    print('Saved', TEST.resolve(), dict(Counter(kinds)), 'positions', positions)
+    print('Saved', target_path.resolve(), dict(Counter(kinds)), 'positions', positions)
 
 
 def score_test(probability, threshold, labels, kinds):
@@ -506,6 +528,24 @@ def make_hybrid_set(rng, pool, scale, windows_per_event, shifts, noise, train_se
 
 HARMONY_EVENTS = {'single': 20, 'dyad': 25, 'chord': 35, 'chord_then_note': 8,
                   'chord_restrum': 7, 'no_pick': 5}
+# Added on top of HARMONY_EVENTS (percent of the base total) so the base scenes stay identical.
+RINGING_EVENTS = {'note_then_note': 8, 'note_restrum': 4}
+MEMBER_REPICK_EVENTS = {'dyad_member_repick': 4, 'chord_member_repick': 4}
+MUTED_EVENTS = {'muted_pick': 2, 'muted_over_ringing': 2}
+# Strums over five or six strings with doubled notes; half are re-strums over the ringing chord.
+FULL_STRUM_EVENTS = {'full_strum': 6, 'full_restrum': 6}
+FULL_STRUM_GAP_S, FULL_STRUM_WINDOW_FRETS = (.15, 1.2), 3
+FULL_DRONE_SHARE, FULL_PARTIAL_SHARE, FULL_CHANGE_SHARE = .3, .3, .35
+# Experimental: a note changed without a pick (hammer-on/pull-off) while other strings ring.
+LEGATO_EVENTS = {'chord_legato': 3}
+LEGATO_SKIP_S, LEGATO_QUIETER_DB = .04, (3., 9.)
+MUTED_SOURCE = Path('recordings/muted.wav')
+MUTED_LABELS = Path('artifacts/muted_labels_20261125')
+# Picks at or after this time are validation only; train crops end 0.3 s before it.
+MUTED_VALIDATION_FROM_S = 51.9
+RINGING_GAP_S = (.15, 1.5)
+HARMONY_SPLITS = (('train', 400, 29300, 4, (0, 1, 2)),
+                  ('validation', 401, 3664, 2, (0,)))
 HARMONY_FAMILIES = {
     'major': (30, ((0, 4, 7),)), 'minor': (25, ((0, 3, 7),)),
     'dom7': (12, ((0, 4, 7, 10),)), 'min7': (8, ((0, 3, 7, 10),)),
@@ -528,11 +568,46 @@ def weighted_key(rng, weights):
     return keys[int(rng.choice(len(keys), p=np.array(list(weights.values())) / sum(weights.values())))]
 
 
-def harmony_counts(total):
+def load_muted_picks():
+    """Confirmed muted picks as (train, validation) note pools; each crop stops before the next detection."""
+    import hashlib
+    manifest = json.loads((MUTED_LABELS / 'manifest.json').read_text())
+    if hashlib.sha256(MUTED_SOURCE.read_bytes()).hexdigest() != manifest['source_sha256']:
+        raise ValueError(f'{MUTED_SOURCE} does not match the confirmed labels')
+    audio = read_audio(MUTED_SOURCE)
+    picks = list(csv.DictReader((MUTED_LABELS / 'labels.csv').open()))
+    assert all(row['status'] == 'confirmed' and row['event'] == 'muted_pick' for row in picks)
+    boundaries = sorted(float(row['time_s']) for row in picks + list(csv.DictReader((MUTED_LABELS / 'excluded.csv').open())))
+    pools = {'train': [], 'validation': []}
+    for row in picks:
+        time = float(row['time_s'])
+        split = 'validation' if time >= MUTED_VALIDATION_FROM_S else 'train'
+        later = [b for b in boundaries if b > time + 1e-6]
+        end = min([time + .5, (later[0] - .01) if later else len(audio) / RATE]
+                  + ([MUTED_VALIDATION_FROM_S - .3] if split == 'train' else []))
+        crop = audio[round((time - .05) * RATE):round(end * RATE)]
+        if end - time < .1:
+            continue
+        pools[split].append({'id': f'{MUTED_SOURCE}#{row["id"]}', 'audio': [crop] * len(SHIFTS), 'onset': .05,
+                             'limit': len(crop) / RATE, 'time_s': time})
+    return pools['train'], pools['validation']
+
+
+def harmony_counts(total, ringing=False, member_repick=0., muted=False, extra=None):
     counts = {kind: total * weight // 100 for kind, weight in HARMONY_EVENTS.items()}
     remainder = sorted(counts, key=lambda kind: -(total * HARMONY_EVENTS[kind] % 100))
     for kind in remainder[:total - sum(counts.values())]:
         counts[kind] += 1
+    if ringing:
+        counts.update({kind: total * weight // 100 for kind, weight in RINGING_EVENTS.items()})
+    if member_repick:
+        scale = float(member_repick)
+        counts.update({kind: round(total * weight * scale) // 100 for kind, weight in MEMBER_REPICK_EVENTS.items()})
+    if muted:
+        events = muted if isinstance(muted, dict) else MUTED_EVENTS
+        counts.update({kind: round(total * weight) // 100 for kind, weight in events.items()})
+    for kind, weight in (extra or {}).items():
+        counts[kind] = round(total * weight) // 100
     return counts
 
 
@@ -588,20 +663,61 @@ def draw_harmony_chord(rng, families, by_position, min_duration=0.):
     return notes, family, root
 
 
-def make_harmony_set(rng, pool, total, windows_per_event, shifts, noise, excluded_sets):
+def draw_full_voicing(rng, families, by_position, min_duration=0.):
+    """Five or six strings in one hand position sounding a common chord; some strings may be open drones."""
+    family = weighted_key(rng, {name: spec[0] for name, spec in HARMONY_FAMILIES.items()})
+    roots = pick_one(rng, families[family])
+    classes = roots[pick_one(rng, sorted(roots))][0]['classes']
+    base = int(rng.integers(0, 12 - FULL_STRUM_WINDOW_FRETS))
+    drone = bool(rng.random() < FULL_DRONE_SHARE)
+    usable = lambda position: [p for p in by_position.get(position, ()) if p['limit'] - p['onset'] > min_duration]
+    notes = []
+    for string in range(1, 7):
+        if drone and rng.random() < .5 and usable((string, 0)):
+            notes.append(pick_one(rng, usable((string, 0))))
+            continue
+        options = [(string, fret) for fret in (0, *range(max(base, 1), base + FULL_STRUM_WINDOW_FRETS + 1))
+                   if (OPEN_MIDI[string - 1] + fret) % 12 in classes and usable((string, fret))]
+        if options:
+            notes.append(pick_one(rng, usable(pick_one(rng, options))))
+    sounding = {note['label'] for note in notes}
+    if len(notes) < 5 or not 3 <= len(sounding) <= 5:
+        return None
+    return notes, [f'family={family}', f'drone={drone}', f'strings={len(notes)}', f'classes={len(sounding)}']
+
+
+def adjacent_strings(rng, notes):
+    """Three or more neighbouring strings of a voicing, as hit by a partial strum."""
+    ordered = sorted(notes, key=lambda note: note['string'])
+    size = int(rng.integers(3, len(ordered)))
+    start = int(rng.integers(0, len(ordered) - size + 1))
+    return ordered[start:start + size]
+
+
+def make_harmony_set(rng, pool, total, windows_per_event, shifts, noise, excluded_sets, *, detune=False,
+                     ringing=False, member_repick=False, muted_pool=None, muted_events=None, extra_events=None,
+                     ringing_sink=None):
+    if muted_pool is not None and (detune or not muted_pool):
+        raise ValueError('Muted scenes need a non-empty pool and no detuning')
     families, intervals, by_position = build_harmony_index(pool, excluded_sets)
     classes = {label: [pick for pick in pool if pick['label'] == label] for label in range(12)}
     if not all(classes.values()):
         raise RuntimeError('Common-harmony pool must contain all twelve pitch classes')
     windows, targets, kinds, stats = [], [], [], Counter()
     gain = lambda: float(rng.uniform(-6, 0))
-    shift = lambda: int(rng.choice(shifts))
-    for kind, count in harmony_counts(total).items():
+
+    def shift():
+        drawn = int(rng.choice(shifts))
+        return drawn if detune else 0
+
+    muted = (muted_events or MUTED_EVENTS) if muted_pool is not None else False
+    for kind, count in harmony_counts(total, ringing, member_repick, muted, extra_events).items():
         for _ in range(count):
             for attempt in range(200):
                 audio = np.zeros(round((EVENT_AT_S + .5) * RATE), np.float32)
                 target = np.zeros(12, np.float32)
                 metadata = []
+                voices = None
                 if kind == 'single':
                     label = int(rng.integers(12))
                     pick = pick_one(rng, classes[label])
@@ -615,6 +731,144 @@ def make_harmony_set(rng, pool, total, windows_per_event, shifts, noise, exclude
                     notes = [pick_one(rng, by_position[position]) for position in positions]
                     add_strum(rng, audio, notes, EVENT_AT_S, len(audio) / RATE, shift, gain, target)
                     metadata = [f'dyad/interval={interval}']
+                elif kind in RINGING_EVENTS:
+                    gap = float(rng.uniform(*RINGING_GAP_S))
+                    options = [pick for pick in classes[int(rng.integers(12))] if pick['limit'] - pick['onset'] > gap + .4]
+                    if not options:
+                        continue
+                    ringing_pick = pick_one(rng, options)
+                    if kind == 'note_restrum':
+                        new = pick_one(rng, by_position[(ringing_pick['string'], ringing_pick['fret'])])
+                    else:
+                        other = [label for label in range(12) if label != ringing_pick['label']]
+                        new = pick_one(rng, classes[other[int(rng.integers(len(other)))]])
+                    same_string = new['string'] == ringing_pick['string']
+                    # A new pick on the same string stops the ringing note.
+                    end = len(audio) / RATE
+                    voices = [(ringing_pick, EVENT_AT_S - gap, EVENT_AT_S if same_string else end, shift(), gain()),
+                              (new, EVENT_AT_S, end, shift(), gain())]
+                    for voice in voices:
+                        add_note(audio, *voice)
+                    target[new['label']] = 1
+                    metadata = [f'{kind}/same_string={same_string}']
+                elif kind in MEMBER_REPICK_EVENTS:
+                    arpeggiated = bool(rng.random() < .5)
+                    if kind == 'dyad_member_repick':
+                        interval = weighted_key(rng, {name: spec[0] for name, spec in HARMONY_INTERVALS.items()})
+                        roots = intervals[interval]
+                        gaps = ([float(rng.uniform(*RINGING_GAP_S)) for _ in range(2)] if arpeggiated
+                                else [float(rng.uniform(*RINGING_GAP_S))] * 2)
+                        min_dur = max(gaps) + .4
+                        root = pick_one(rng, sorted(roots))
+                        options = [positions for positions in roots[root]
+                                   if all(any(p['limit'] - p['onset'] > min_dur for p in by_position[pos])
+                                          for pos in positions)]
+                        if not options:
+                            continue
+                        positions = pick_one(rng, options)
+                        notes = [pick_one(rng, [p for p in by_position[pos] if p['limit'] - p['onset'] > min_dur])
+                                 for pos in positions]
+                        metadata = [f'{kind}/interval={interval}', f'{kind}/arpeggiated={arpeggiated}']
+                    else:
+                        max_gap = float(rng.uniform(*RINGING_GAP_S))
+                        drawn = draw_harmony_chord(rng, families, by_position, max_gap + .4)
+                        if drawn is None:
+                            continue
+                        notes, family, _ = drawn
+                        gaps = [float(rng.uniform(RINGING_GAP_S[0], max_gap)) if arpeggiated else max_gap
+                                for _ in notes]
+                        metadata = [f'{kind}/family={family}', f'{kind}/arpeggiated={arpeggiated}']
+                    repick_idx = int(rng.integers(len(notes)))
+                    repick_src = notes[repick_idx]
+                    new = pick_one(rng, by_position[(repick_src['string'], repick_src['fret'])])
+                    end = len(audio) / RATE
+                    if arpeggiated:
+                        for idx, (note, gap) in enumerate(zip(notes, gaps)):
+                            add_note(audio, note, EVENT_AT_S - gap, EVENT_AT_S if idx == repick_idx else end,
+                                     shift(), gain())
+                    else:
+                        kept = [note for idx, note in enumerate(notes) if idx != repick_idx]
+                        add_strum(rng, audio, kept, EVENT_AT_S - gaps[0], end, shift, gain, np.zeros(12, np.float32))
+                        add_note(audio, repick_src, EVENT_AT_S - gaps[0], EVENT_AT_S, shift(), gain())
+                    add_note(audio, new, EVENT_AT_S, end, shift(), gain())
+                    target[new['label']] = 1
+                elif kind in MUTED_EVENTS:
+                    muted = pick_one(rng, muted_pool)
+                    end = len(audio) / RATE
+                    ringing_under = 'none'
+                    if kind == 'muted_over_ringing':
+                        gap = float(rng.uniform(*RINGING_GAP_S))
+                        if rng.random() < .5:
+                            options = [p for p in classes[int(rng.integers(12))] if p['limit'] - p['onset'] > gap + .4]
+                            if not options:
+                                continue
+                            add_note(audio, pick_one(rng, options), EVENT_AT_S - gap, end, shift(), gain())
+                            ringing_under = 'note'
+                        else:
+                            drawn = draw_harmony_chord(rng, families, by_position, gap + .4)
+                            if drawn is None:
+                                continue
+                            add_strum(rng, audio, drawn[0], EVENT_AT_S - gap, end, shift, gain,
+                                      np.zeros(12, np.float32))
+                            ringing_under = 'chord'
+                    add_note(audio, muted, EVENT_AT_S, end, shift(), gain())
+                    metadata = [f'{kind}/ringing={ringing_under}']
+                elif kind in FULL_STRUM_EVENTS:
+                    end = len(audio) / RATE
+                    restrum = kind == 'full_restrum'
+                    gap = float(rng.uniform(*FULL_STRUM_GAP_S))
+                    drawn = draw_full_voicing(rng, families, by_position, gap + .4 if restrum else 0.)
+                    if drawn is None:
+                        continue
+                    notes, details = drawn
+                    partial = bool(rng.random() < FULL_PARTIAL_SHARE)
+                    struck = adjacent_strings(rng, notes) if partial else notes
+                    change = False
+                    if restrum:
+                        change = bool(rng.random() < FULL_CHANGE_SHARE)
+                        if change:
+                            earlier = draw_full_voicing(rng, families, by_position, gap + .4)
+                            if earlier is None:
+                                continue
+                            add_strum(rng, audio, earlier[0], EVENT_AT_S - gap, EVENT_AT_S, shift, gain,
+                                      np.zeros(12, np.float32))
+                        else:
+                            hit = {note['string'] for note in struck}
+                            ringing_on = [note for note in notes if note['string'] not in hit]
+                            if ringing_on:
+                                add_strum(rng, audio, ringing_on, EVENT_AT_S - gap, end, shift, gain,
+                                          np.zeros(12, np.float32))
+                            add_strum(rng, audio, [note for note in notes if note['string'] in hit],
+                                      EVENT_AT_S - gap, EVENT_AT_S, shift, gain, np.zeros(12, np.float32))
+                            struck = [pick_one(rng, by_position[(note['string'], note['fret'])]) for note in struck]
+                    add_strum(rng, audio, struck, EVENT_AT_S, end, shift, gain, target)
+                    metadata = [f'{kind}/{detail}' for detail in details] + [f'{kind}/partial={partial}',
+                                                                             f'{kind}/change={change}']
+                elif kind in LEGATO_EVENTS:
+                    end = len(audio) / RATE
+                    gap = float(rng.uniform(.2, 1.2))
+                    drawn = draw_harmony_chord(rng, families, by_position, gap + .4)
+                    if drawn is None:
+                        continue
+                    notes = drawn[0]
+                    old = pick_one(rng, notes)
+                    steps = [step for step in (-3, -2, -1, 1, 2, 3)
+                             if any(p['limit'] - p['onset'] > .5 for p in by_position.get((old['string'], old['fret'] + step), ()))]
+                    if not steps:
+                        continue
+                    step = pick_one(rng, steps)
+                    new = pick_one(rng, [p for p in by_position[(old['string'], old['fret'] + step)]
+                                         if p['limit'] - p['onset'] > .5])
+                    alone = bool(rng.random() < .3)
+                    kept = [] if alone else [note for note in notes if note is not old]
+                    if kept:
+                        add_strum(rng, audio, kept, EVENT_AT_S - gap, end, shift, gain, np.zeros(12, np.float32))
+                    add_note(audio, old, EVENT_AT_S - gap, EVENT_AT_S, shift(), gain())
+                    # Start after the recorded pick attack so the new note enters without one.
+                    add_note(audio, {**new, 'onset': new['onset'] + LEGATO_SKIP_S}, EVENT_AT_S, end, shift(),
+                             gain() - float(rng.uniform(*LEGATO_QUIETER_DB)))
+                    target[new['label']] = 1
+                    metadata = [f'{kind}/direction={"hammer_on" if step > 0 else "pull_off"}', f'{kind}/alone={alone}']
                 else:
                     gap = float(rng.uniform(.25, 2.))
                     duration = 0. if kind == 'chord' else gap + .4
@@ -652,12 +906,20 @@ def make_harmony_set(rng, pool, total, windows_per_event, shifts, noise, exclude
             stats[f'{kind}/scored_classes={int((target == 1).sum())}'] += 1
             level = float(rng.uniform(*TRAIN_NOISE_DB)) if isinstance(TRAIN_NOISE_DB, tuple) else TRAIN_NOISE_DB
             audio += noise_bed(rng, noise, len(audio), level)
+            if ringing_sink is not None:
+                jitters = [float(rng.uniform(*JITTER_S)) for _ in range(windows_per_event)]
+                if kind in getattr(ringing_sink, 'kinds', RINGING_EVENTS):
+                    ringing_sink(kind, audio, target, voices, level, jitters)
+                continue
             bands = band_features(audio[round((EVENT_AT_S - .3) * RATE):], FEATURES)
             for _ in range(windows_per_event):
-                windows.append(event_window(bands, .3, float(rng.uniform(*JITTER_S)), POST_MS))
+                windows.append(event_window(bands, .3, float(rng.uniform(*JITTER_S)), POST_MS, pre_ms=PRE_MS))
                 targets.append(target)
                 kinds.append(kind)
-    return np.stack(windows), np.stack(targets), np.array(kinds), dict(sorted(stats.items()))
+    audit = dict(sorted(stats.items()))
+    if ringing_sink is not None:
+        return None, None, None, audit
+    return np.stack(windows), np.stack(targets), np.array(kinds), audit
 
 
 def note_label(pick):
@@ -744,10 +1006,11 @@ def preview(args):
     print('Saved', out.resolve())
 
 
-def build_random_test():
-    if RANDOM_TEST.exists():
-        raise ValueError(f'Refusing to overwrite {RANDOM_TEST}')
-    _, held, positions = split()
+def build_random_test(full_coverage=False):
+    target_path = FULL_COVERAGE_RANDOM_TEST if full_coverage else RANDOM_TEST
+    if target_path.exists():
+        raise ValueError(f'Refusing to overwrite {target_path}')
+    _, held, positions = split(full_coverage=full_coverage)
     index, _ = build_random_voicing_index(held)
     missing = [size for size, count in RANDOM_TEST_MIX.items() if count and not index.get(size)]
     if missing:
@@ -755,10 +1018,11 @@ def build_random_test():
     x, labels, kinds, physical, classes, spans = make_random_set(
         np.random.default_rng(RANDOM_TEST_SEED), held, RANDOM_TEST_MIX, 1., 1, [0],
         load_noise('reference'), TEST_NOISE_DB, jitter=False)
-    RANDOM_TEST.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(RANDOM_TEST, windows=x, labels=labels, kinds=kinds,
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(target_path, windows=x, labels=labels, kinds=kinds,
                         physical_counts=physical, distinct_class_counts=classes, spans=spans)
-    (RANDOM_TEST.parent / 'manifest.json').write_text(json.dumps({
+    (target_path.parent / 'manifest.json').write_text(json.dumps({
+        'split_mode': 'full_coverage' if full_coverage else 'legacy_position_holdout',
         'events': dict(Counter(kinds)), 'seed': RANDOM_TEST_SEED, 'held_out_positions': positions,
         'features': FEATURES, 'post_ms': POST_MS,
         'playable_voicings_by_note_count': {str(size): len(index.get(size, [])) for size in RANDOM_TEST_MIX},
@@ -766,9 +1030,11 @@ def build_random_test():
         'voicings': 'Uniform over playable physical-note combinations: distinct strings, fretted notes within a '
                     f'{MAX_FRET_SPAN}-fret span, open strings allowed; octave doubling allowed.',
         'labels': 'Pitch-class multilabel targets; physical note count and distinct pitch-class count stored separately.',
-        'limitation': 'Fretboard positions are held out, but their pitch classes occur in training at other positions. '
+        'limitation': 'Source-clip disjoint for unique-MIDI positions (G#2, C#5, D#5); full-position holdout for the '
+                      'other 9 classes.' if full_coverage else
+                      'Fretboard positions are held out, but their pitch classes occur in training at other positions. '
                       'Held-out positions are on strings 1, 3, 4 and 6 only.'}, indent=2))
-    print('Saved', RANDOM_TEST.resolve(), dict(Counter(kinds)))
+    print('Saved', target_path.resolve(), dict(Counter(kinds)))
 
 
 def build_chord_test():
@@ -848,6 +1114,13 @@ def error_diagnostics(probability, threshold, labels):
                 for count in sorted(set(np.count_nonzero(labels, axis=1).tolist()))}}
 
 
+def split_training_clips(pool, rng):
+    clips = sorted({pick['id'].rsplit('#', 1)[0] for pick in pool})
+    validation = {clip for clip in clips if rng.random() < .2}
+    return ([pick for pick in pool if pick['id'].rsplit('#', 1)[0] not in validation],
+            [pick for pick in pool if pick['id'].rsplit('#', 1)[0] in validation])
+
+
 def run(args):
     import tensorflow as tf
     tf.config.threading.set_intra_op_parallelism_threads(8)
@@ -855,30 +1128,47 @@ def run(args):
     out = Path(args.out)
     if out.exists() and any(out.iterdir()):
         raise ValueError(f'Choose a new output directory: {out}')
-    pool, test, positions = split()
+    pool, test, positions = split(full_coverage=args.full_coverage_split)
+    assert not {p['id'].rsplit('#', 1)[0] for p in pool} & {p['id'].rsplit('#', 1)[0] for p in test}
     assert not {p['id'] for p in pool} & ({p['id'] for p in test} | five_note_reference()[3])
     five_rows, five_audio, five_truth, _ = five_note_reference()
     train_chord_sets, test_chord_sets = chord_set_partition(pool + test)
     assert not train_chord_sets & test_chord_sets
     events.CLASS_BALANCED = True
     rng = np.random.default_rng(args.seed)
-    clips = sorted({p['id'].rsplit('#', 1)[0] for p in pool})
-    validation_clips = {clip for clip in clips if rng.random() < .2}
-    train_pool = [p for p in pool if p['id'].rsplit('#', 1)[0] not in validation_clips]
-    val_pool = [p for p in pool if p['id'].rsplit('#', 1)[0] in validation_clips]
+    train_pool, val_pool = split_training_clips(pool, rng)
+    if args.full_coverage_split:
+        missing_midis = ({OPEN_MIDI[p['string'] - 1] + p['fret'] for p in pool}
+                         - {OPEN_MIDI[p['string'] - 1] + p['fret'] for p in train_pool})
+        assert not missing_midis, f'Training split missing MIDI pitches: {sorted(missing_midis)}'
     noise = load_noise('train')
     harmony_stats = None
     if args.common_harmony:
         out.mkdir(parents=True)
         harmony_stats = {}
         datasets = []
-        for name, source, seed, total, copies, shifts in (
-                ('train', train_pool, args.seed + 400, 29300, 4, [0, 1, 2]),
-                ('validation', val_pool, args.seed + 401, 3664, 2, [0])):
-            dataset = make_harmony_set(np.random.default_rng(seed), source, total, copies, shifts, noise,
-                                       test_chord_sets)
+        member_repick = args.member_repick_scale if args.member_repick_scenes else 0.
+        muted_pools = load_muted_picks() if args.muted_scenes else (None, None)
+        muted_events = ({'muted_pick': MUTED_EVENTS['muted_pick']} if args.muted_alone_only else MUTED_EVENTS) \
+            if args.muted_scenes else False
+        if muted_events:
+            muted_events = {kind: weight * args.muted_scale for kind, weight in muted_events.items()}
+        extra_events = {kind: weight * args.full_strum_scale for kind, weight in FULL_STRUM_EVENTS.items()} \
+            if args.full_strum_scale else {}
+        if args.legato_scenes:
+            extra_events.update(LEGATO_EVENTS)
+        for (name, offset, total, copies, shifts), source, muted_pool in zip(
+                HARMONY_SPLITS, (train_pool, val_pool), muted_pools, strict=True):
+            dataset = make_harmony_set(np.random.default_rng(args.seed + offset), source, total, copies, shifts, noise,
+                                       test_chord_sets, detune=args.legacy_harmony_detune,
+                                       ringing=args.ringing_scenes, member_repick=member_repick, muted_pool=muted_pool,
+                                       muted_events=muted_events or None, extra_events=extra_events)
             datasets.append(dataset[:3])
-            harmony_stats[name] = {'event_counts': harmony_counts(total), 'statistics': dataset[3]}
+            harmony_stats[name] = {'event_counts': harmony_counts(total, args.ringing_scenes, member_repick,
+                                                                  muted_events, extra_events),
+                                   'statistics': dataset[3]}
+            if muted_pool is not None:
+                harmony_stats[name]['muted_source_picks'] = len(muted_pool)
             print('HARMONY_DATA', name, json.dumps(harmony_stats[name]), flush=True)
             del dataset
         train_set, val_set = datasets
@@ -928,15 +1218,18 @@ def run(args):
     # The pick audio is only needed to build examples; release it before training.
     del pool, test, train_pool, val_pool, noise
     gc.collect()
-    data = np.load(TEST)
-    test_input = to_input(np.stack([event_window(band_features(clip, FEATURES), .3, post_ms=POST_MS) for clip in data['audio']]))
+    test_path = FULL_COVERAGE_TEST if args.full_coverage_split else TEST
+    random_path = FULL_COVERAGE_RANDOM_TEST if args.full_coverage_split else RANDOM_TEST
+    data = np.load(test_path)
+    test_input = to_input(np.stack([event_window(band_features(clip, FEATURES), .3, post_ms=POST_MS, pre_ms=PRE_MS)
+                                    for clip in data['audio']]), delta_channel=args.delta_channel)
     chord_data = np.load(CHORD_TEST)
-    chord_input = to_input(chord_data['windows'])
-    random_data = np.load(RANDOM_TEST) if args.random_scale or args.hybrid_scale or args.common_harmony else None
-    random_input = to_input(random_data['windows']) if random_data is not None else None
+    chord_input = to_input(chord_data['windows'], delta_channel=args.delta_channel)
+    random_data = np.load(random_path) if args.random_scale or args.hybrid_scale or args.common_harmony else None
+    random_input = to_input(random_data['windows'], delta_channel=args.delta_channel) if random_data is not None else None
     track_rows, track_audio, track_truth = reference_track()
     out.mkdir(parents=True, exist_ok=True)
-    report = {'output_mode': 'all', 'output_notes': NOTE_NAMES, 'features': FEATURES, 'post_ms': POST_MS,
+    report = {'output_mode': 'all', 'output_notes': NOTE_NAMES, 'features': FEATURES, 'post_ms': POST_MS, 'pre_ms': PRE_MS,
               'chords': 'realistic', 'focused_mix': True, 'class_balanced_draws': True, 'scale': args.scale,
               'chord_scale': args.chord_scale, 'chord_mix': chord_mix if args.chord_scale else None,
               'random_scale': args.random_scale,
@@ -954,6 +1247,20 @@ def run(args):
               'hybrid_scale': args.hybrid_scale,
               'common_harmony': {'event_weights': HARMONY_EVENTS, 'family_weights_and_templates': HARMONY_FAMILIES,
                                  'interval_weights_and_steps': HARMONY_INTERVALS, 'audit': harmony_stats,
+                                 'legacy_per_note_detuning': args.legacy_harmony_detune,
+                                 'ringing_scenes': {'percent_added': RINGING_EVENTS, 'gap_s': RINGING_GAP_S}
+                                                   if args.ringing_scenes else None,
+                                 'member_repick_scenes': {'percent_added': {k: v * args.member_repick_scale
+                                                                            for k, v in MEMBER_REPICK_EVENTS.items()},
+                                                          'scale': args.member_repick_scale, 'gap_s': RINGING_GAP_S}
+                                                         if args.member_repick_scenes else None,
+                                 'muted_scenes': {'percent_added': muted_events if args.common_harmony else None,
+                                                  'labels': str(MUTED_LABELS),
+                                                  'validation_from_s': MUTED_VALIDATION_FROM_S,
+                                                  'target': 'all pitch classes 0'}
+                                                 if args.muted_scenes else None,
+                                 'extra_scenes_percent_added': extra_events or None,
+                                 'lr_decay': args.lr_decay,
                                  'extension_policy': 'Root/guide-tone reductions: 9, m9, maj9, 11, 13; 7sus4.',
                                  'root_policy': 'Uniform among available roots after held-out-set exclusion.'}
                                 if args.common_harmony else None,
@@ -962,8 +1269,12 @@ def run(args):
                          'common_families': COMMON_FAMILIES, 'stats': hybrid_stats} if args.hybrid_scale else None,
               'all_event_windows': {'train': dict(Counter(train_set[2])), 'validation': dict(Counter(val_set[2]))},
               'widths': args.widths, 'parameters': None, 'thresholds_searched': list(THRESHOLDS),
+              'delta_channel': args.delta_channel, 'batch_norm': args.batch_norm,
+              'freq_pools': args.freq_pools, 'kernel_freq': args.kernel_freq, 'hidden_dense': args.hidden_dense,
+              'causal_mask': args.causal_mask,
               'asymmetric_chords': args.asymmetric_chords,
               'training_loss_weights': {'false_chord_note': args.chord_false_loss_weight,
+                                        'false_single_and_no_attack_note': args.single_false_loss_weight,
                                         'missed_two_class_note': 1.,
                                         'missed_three_class_note': args.chord_miss_three_loss_weight,
                                         'missed_four_class_note': args.chord_miss_four_loss_weight,
@@ -977,7 +1288,8 @@ def run(args):
                                'cardinality': 'Attacked classes including quiet masked tones; masked tones remain unscored.',
                                'threshold_selection': 'Minimum validation weighted error; exact-set tie-break.'}
                               if args.asymmetric_chords else None,
-              'test': str(TEST), 'chord_test': str(CHORD_TEST), 'random_test': str(RANDOM_TEST),
+              'test': str(test_path), 'chord_test': str(CHORD_TEST), 'random_test': str(random_path),
+              'split_mode': 'full_coverage' if args.full_coverage_split else 'legacy_position_holdout',
               'reference_track': str(REFERENCE_TRACK),
               'held_out_positions': positions, 'five_note_reference': str(FIVE_NOTE),
               'five_note_note': 'its source clips (take p2 of A string frets 0-4) are excluded from training; '
@@ -990,12 +1302,19 @@ def run(args):
                         asymmetric_chords=args.asymmetric_chords,
                         chord_false_weight=args.chord_false_loss_weight,
                         chord_miss_three_weight=args.chord_miss_three_loss_weight,
-                        chord_miss_four_weight=args.chord_miss_four_loss_weight)
+                        chord_miss_four_weight=args.chord_miss_four_loss_weight,
+                        stream_batches=args.stream_batches, lr_decay=args.lr_decay,
+                        delta_channel=args.delta_channel, batch_norm=args.batch_norm,
+                        freq_pools=tuple(args.freq_pools), kernel_freq=args.kernel_freq,
+                        hidden_dense=args.hidden_dense,
+                        single_false_weight=args.single_false_loss_weight,
+                        causal_mask=args.causal_mask)
         report['parameters'] = int(model.count_params())
         model.save(out / f'float_seed{seed}.keras')
         if seed == args.seeds[0]:
             model.save(out / 'float.keras')
-        val_probability = 1 / (1 + np.exp(-model(to_input(val_set[0]), training=False).numpy()))
+        val_probability = 1 / (1 + np.exp(-model(to_input(val_set[0], delta_channel=args.delta_channel),
+                                                 training=False).numpy()))
         val_truth, val_known = val_set[1] > .5, val_set[1] >= 0
         threshold = max(THRESHOLDS, key=lambda t: np.mean(np.all(((val_probability >= t) == val_truth) | ~val_known, axis=1)))
         exact_threshold = threshold
@@ -1052,6 +1371,7 @@ def run(args):
 
 
 def main():
+    global POST_MS, PRE_MS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('test', 'chord-test', 'random-test', 'train', 'preview'))
     parser.add_argument('--out', default='artifacts/all_events_20261103')
@@ -1062,24 +1382,81 @@ def main():
                         help='Scale for HYBRID_MIX standalone chords plus chord interactions (replaces --chord-scale)')
     parser.add_argument('--common-harmony', action='store_true',
                         help='Replace all training examples with the weighted common-harmony distribution')
+    parser.add_argument('--legacy-harmony-detune', action='store_true',
+                        help='Restore independent per-note detuning for common-harmony training')
+    parser.add_argument('--member-repick-scale', type=float, default=1.,
+                        help='Scale factor on MEMBER_REPICK_EVENTS when --member-repick-scenes is set')
+    parser.add_argument('--member-repick-scenes', action='store_true',
+                        help='Add re-pick of one member note while a dyad or chord is ringing')
+    parser.add_argument('--muted-scenes', action='store_true',
+                        help='Add confirmed muted picks (alone or over ringing notes) with no pitch target')
+    parser.add_argument('--muted-alone-only', action='store_true',
+                        help='With --muted-scenes, keep only muted picks alone (no ringing notes underneath)')
+    parser.add_argument('--muted-scale', type=float, default=1., help='Scale factor on the muted scene share')
+    parser.add_argument('--full-strum-scale', type=float, default=0.,
+                        help='Add 5-6 string strums and re-strums: scale factor on FULL_STRUM_EVENTS')
+    parser.add_argument('--legato-scenes', action='store_true',
+                        help='Add hammer-on/pull-off style note changes over ringing strings (experimental)')
+    parser.add_argument('--lr-decay', action='store_true',
+                        help='Halve the learning rate after 3 and 6 epochs without validation improvement')
+    parser.add_argument('--ringing-scenes', action='store_true',
+                        help='Add new-note-over-ringing-note and same-note re-pick scenes to common-harmony training')
     parser.add_argument('--asymmetric-chords', action='store_true',
                         help='Penalize false chord tones more than omissions, using cardinality-aware weights')
     parser.add_argument('--chord-false-loss-weight', type=float, default=2.)
+    parser.add_argument('--single-false-loss-weight', type=float, default=1.,
+                        help='False-note loss weight for single-note and no-attack/muted events (default 1.0)')
     parser.add_argument('--chord-miss-three-loss-weight', type=float, default=.85)
     parser.add_argument('--chord-miss-four-loss-weight', type=float, default=.75)
     parser.add_argument('--widths', type=int, nargs=3, default=[8, 16, 24], help='Conv filters per layer')
+    parser.add_argument('--delta-channel', action='store_true',
+                        help='Append a second input channel of each frame minus the pre-onset mean')
+    parser.add_argument('--batch-norm', action='store_true', help='Add BatchNormalization after each Conv2D')
+    parser.add_argument('--freq-pools', type=int, nargs=3, default=[2, 2, 2],
+                        help='Frequency MaxPool stride per conv layer')
+    parser.add_argument('--kernel-freq', type=int, default=5, help='Frequency kernel width for Conv2D')
+    parser.add_argument('--hidden-dense', type=int, default=0,
+                        help='If >0, pool time and add a hidden Dense layer before the output')
+    parser.add_argument('--post-ms', type=int, default=POST_MS,
+                        help='Post-onset audio window length in milliseconds (default 192)')
+    parser.add_argument('--pre-ms', type=int, default=PRE_MS,
+                        help='Pre-onset audio window length in milliseconds (default 96)')
+    parser.add_argument('--sus-weight', type=float, default=5.,
+                        help='Relative harmony-family weight for sus2/sus4 chords (default 5)')
+    parser.add_argument('--causal-mask', action='store_true',
+                        help='Train an anytime model by randomly masking future frames at 48/84/120/156/192 ms')
+    parser.add_argument('--stream-batches', action='store_true', help='Convert training inputs to tensors one batch at a time')
+    parser.add_argument('--full-coverage-split', action='store_true',
+                        help='Hold out only take p2 for unique-MIDI positions so all 36 absolute pitches appear in training')
     parser.add_argument('--seed', type=int, default=20261029)
     parser.add_argument('--seeds', type=int, nargs='+', default=[42, 43, 44])
     parser.add_argument('--epochs', type=int, default=60)
     args = parser.parse_args()
     if args.common_harmony and (args.chord_scale or args.random_scale or args.hybrid_scale):
         parser.error('--common-harmony replaces all add-on dataset modes')
-    if min(args.chord_false_loss_weight, args.chord_miss_three_loss_weight,
-           args.chord_miss_four_loss_weight) <= 0.:
+    if args.legacy_harmony_detune and not (args.command == 'train' and args.common_harmony):
+        parser.error('--legacy-harmony-detune requires train --common-harmony')
+    if args.muted_scenes and not (args.command == 'train' and args.common_harmony) or (
+            args.muted_scenes and args.legacy_harmony_detune):
+        parser.error('--muted-scenes requires train --common-harmony without --legacy-harmony-detune')
+    if args.muted_alone_only and not args.muted_scenes:
+        parser.error('--muted-alone-only requires --muted-scenes')
+    if (args.full_strum_scale or args.legato_scenes) and not (args.command == 'train' and args.common_harmony):
+        parser.error('--full-strum-scale and --legato-scenes require train --common-harmony')
+    if args.member_repick_scenes and not (args.command == 'train' and args.common_harmony):
+        parser.error('--member-repick-scenes requires train --common-harmony')
+    if args.ringing_scenes and not (args.command == 'train' and args.common_harmony):
+        parser.error('--ringing-scenes requires train --common-harmony')
+    if min(args.chord_false_loss_weight, args.single_false_loss_weight,
+           args.chord_miss_three_loss_weight, args.chord_miss_four_loss_weight) <= 0.:
         parser.error('Chord loss weights must be positive')
     if args.hybrid_scale and (args.chord_scale or args.random_scale):
         parser.error('--hybrid-scale replaces --chord-scale and --random-scale')
-    {'test': build_test, 'chord-test': build_chord_test, 'random-test': build_random_test,
+    POST_MS = args.post_ms
+    PRE_MS = args.pre_ms
+    HARMONY_FAMILIES['sus'] = (args.sus_weight, HARMONY_FAMILIES['sus'][1])
+    {'test': lambda: build_test(args.full_coverage_split), 'chord-test': build_chord_test,
+     'random-test': lambda: build_random_test(args.full_coverage_split),
      'preview': lambda: preview(args)}.get(args.command, lambda: run(args))()
 
 

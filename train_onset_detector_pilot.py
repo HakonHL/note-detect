@@ -25,25 +25,26 @@ def metrics(truth, probability, threshold):
             'f1': 2 * precision * recall / max(precision + recall, 1e-12)}
 
 
-def prepare_features(data_path, examples_path):
+def prepare_features(data_path, examples_path, post_ms=96):
     examples = list(csv.DictReader(Path(examples_path).open()))
     saved = np.load(data_path, allow_pickle=False)
     audio = saved['audio']
     indices = [index for index, row in enumerate(examples) if row['split'] in ('train', 'validation')]
-    x = np.empty((len(indices), 25, 97, 3), dtype=np.float32)
+    expected_shape = event_features(audio[indices[0]], .1, post_ms=post_ms).shape
+    x = np.empty((len(indices), *expected_shape), dtype=np.float32)
     metadata = []
     for output_index, source_index in enumerate(indices):
         row = examples[source_index]
-        features = event_features(audio[source_index], .1, post_ms=96)
-        if features.shape != (25, 97, 3):
+        features = event_features(audio[source_index], .1, post_ms=post_ms)
+        if features.shape != expected_shape:
             raise ValueError(f'Unexpected feature shape for example {row["example_id"]}: {features.shape}')
         x[output_index] = features
         metadata.append(row)
     return x, np.array([int(row['label']) for row in metadata], dtype=np.float32), metadata
 
 
-def build_model(tf):
-    inputs = tf.keras.Input((25, 97, 3))
+def build_model(tf, input_shape=(25, 97, 3)):
+    inputs = tf.keras.Input(input_shape)
     hidden = inputs
     for filters in (8, 16, 24):
         hidden = tf.keras.layers.Conv2D(filters, (3, 3), padding='same', activation='relu')(hidden)
@@ -58,13 +59,13 @@ def build_model(tf):
     return model
 
 
-def run(data_dir, output, seeds, epochs):
+def run(data_dir, output, seeds, epochs, post_ms=96):
     if output.exists() and any(output.iterdir()):
         raise ValueError(f'Refusing to overwrite {output}')
     import tensorflow as tf
     tf.config.threading.set_intra_op_parallelism_threads(8)
     tf.config.threading.set_inter_op_parallelism_threads(2)
-    x, y, metadata = prepare_features(data_dir / 'windows.npz', data_dir / 'examples.csv')
+    x, y, metadata = prepare_features(data_dir / 'windows.npz', data_dir / 'examples.csv', post_ms=post_ms)
     split = np.array([row['split'] for row in metadata])
     train_mask, val_mask = split == 'train', split == 'validation'
     train_x, train_y = x[train_mask], y[train_mask]
@@ -80,7 +81,7 @@ def run(data_dir, output, seeds, epochs):
     for seed in seeds:
         tf.keras.backend.clear_session()
         tf.keras.utils.set_random_seed(seed)
-        model = build_model(tf)
+        model = build_model(tf, input_shape=train_x.shape[1:])
         history = model.fit(
             train_x, train_y, sample_weight=sample_weight,
             validation_data=(val_x, val_y), batch_size=64, epochs=epochs, shuffle=True, verbose=2,
@@ -112,7 +113,8 @@ def run(data_dir, output, seeds, epochs):
         'train_labels': dict(Counter(map(int, train_y))), 'validation_labels': dict(Counter(map(int, val_y))),
         'validation_groups': sorted({row['group'] for row, include in zip(metadata, val_mask) if include}),
         'training_groups': sorted({row['group'] for row, include in zip(metadata, train_mask) if include}),
-        'input': {'sample_rate_hz': 16000, 'pre_ms': 100, 'post_ms': 96, 'features': 'event_midi_prototype.event_features'},
+        'input': {'sample_rate_hz': 16000, 'pre_ms': 100, 'post_ms': post_ms,
+                  'shape': list(train_x.shape[1:]), 'features': 'event_midi_prototype.event_features'},
         'architecture': 'single sigmoid logit CNN; Conv2D widths 8/16/24 with pooling; Dense32; Dropout0.25',
         'selection': 'validation F1, precision and threshold tie-break only; reserved test not loaded or evaluated',
         'limitations': json.loads((data_dir / 'manifest.json').read_text()).get('limitations')
@@ -133,8 +135,9 @@ def main():
     parser.add_argument('--out', type=Path, default=Path('artifacts/onset_detector_pilot_20261110'))
     parser.add_argument('--seeds', type=int, nargs='+', default=[42, 43, 44])
     parser.add_argument('--epochs', type=int, default=40)
+    parser.add_argument('--post-ms', type=int, default=96)
     args = parser.parse_args()
-    run(args.data, args.out, args.seeds, args.epochs)
+    run(args.data, args.out, args.seeds, args.epochs, post_ms=args.post_ms)
 
 
 if __name__ == '__main__':

@@ -30,6 +30,45 @@ config GUITAR_ONSET_MERGE_MS
 	help
 	  80 matches MERGE_S used by the offline reconstruction scripts.
 
+config GUITAR_POST_MS
+	int "Post-onset audio window length in milliseconds (96 or 192)"
+	depends on GUITAR_EVENT_PITCH
+	default 192
+	help
+	  Audio duration after the onset fed into the 24-row pitch model (96 ms = 2 frames/row, 192 ms = 3 frames/row).
+
+config GUITAR_ANYTIME
+	bool "Stepwise anytime inference at 48 / 84 / 120 ms using a single causally-masked model"
+	depends on GUITAR_EVENT_PITCH
+	default n
+	help
+	  Runs the 192 ms grid model progressively at 48, 84, and 120 ms after each onset,
+	  emitting newly confident pitch classes at each step for a low-latency strum effect.
+
+config GUITAR_ONSET_CNN
+	bool "Gate DSP onset proposals with Axon onset CNN (flux3 + rise10_abs50 + high10)"
+	depends on GUITAR_EVENT_PITCH
+	default n
+	help
+	  Replicates the offline 3-route DSP proposer (flux3, rise10_abs50, high10) gated by
+	  the compiled Axon onset CNN (onset_chordhammer12 s43 @ 0.95) before pitch inference.
+
+config GUITAR_USB_MIDI
+	bool "Send classified guitar pitch events over USB MIDI"
+	depends on GUITAR_EVENT_PITCH && USBD_MIDI2_CLASS
+	default y
+	help
+	  Exposes a USB-MIDI 2.0 (MIDI 1.0 protocol) port on the high-speed USB controller
+	  and sends Note-On/Note-Off messages directly for each classified pitch event.
+
+config GUITAR_USB_AUDIO
+	bool "Stream 16 kHz mono PCM1808 capture over USB Audio Class 2"
+	depends on GUITAR_EVENT_PITCH && USBD_AUDIO2_CLASS
+	default y
+	help
+	  Exposes a 16 kHz 16-bit mono UAC2 microphone interface alongside USB MIDI so
+	  the host or Pi can record or monitor the exact decimated PCM1808 audio stream.
+
 config ASYNC_INFERENCE
 	bool "Run inference asynchronously"
 	default y

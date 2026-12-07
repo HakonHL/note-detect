@@ -356,29 +356,53 @@ def band_features(audio, features='v1', chunk=4096):
     return result
 
 
-def event_window(bands, event_s, jitter_s=0., post_ms=96):
-    frame = round((event_s - CONTEXT_S + jitter_s) * RATE / HOP)
-    count = round((CONTEXT_S + post_ms / 1000) * RATE / HOP)
+def event_window(bands, event_s, jitter_s=0., post_ms=96, pre_ms=96):
+    pre_s = pre_ms / 1000
+    frame = round((event_s - pre_s + jitter_s) * RATE / HOP)
+    count = round((pre_s + post_ms / 1000) * RATE / HOP)
     selected = bands[frame:frame + count]
     if frame < 0 or len(selected) != count:
         raise ValueError('Requested event window is outside the available audio')
-    if post_ms == 96:
+    if count == WINDOW_FRAMES:
         return selected.reshape(WINDOW_FRAMES // 2, 2, bands.shape[1]).mean(1)
     return np.stack([part.mean(0) for part in np.array_split(selected, WINDOW_FRAMES // 2)])
 
 
-def to_input(levels, rng=None, chunk=4096, out=None):
-    """Model input: each block of 96 bands becomes one channel, normalised (and augmented) on its own."""
+CAUSAL_CUTOFFS = (12, 15, 18, 21, 24)  # 8 pre-onset + 4/7/10/13/16 post frames = 48/84/120/156/192 ms
+CAUSAL_WEIGHTS = (.15, .20, .20, .15, .30)
+
+
+def to_input(levels, rng=None, chunk=4096, out=None, delta_channel=False, causal_rows=None):
+    """Model input: each block of 96 bands becomes one channel, normalised (and augmented) on its own.
+
+    With delta_channel=True (single-block input), appends a second channel of each frame minus the pre-onset mean.
+    With causal_rows (int or per-example int array), normalises strictly over frames[:k] and fills frames[k:] with -4.0.
+    """
     count = levels.shape[-1] // 96
-    result = out if out is not None else np.empty(levels.shape[:-1] + (96, count), np.float32)
+    channels = count + (1 if delta_channel else 0)
+    result = out if out is not None else np.empty(levels.shape[:-1] + (96, channels), np.float32)
     tilt = rng.uniform(-9, 9, (len(levels), 1, 1)) * np.linspace(-.5, .5, 96)[None, None] if rng is not None else None
+    rows_arr = np.full(len(levels), int(causal_rows), np.int32) if isinstance(causal_rows, (int, np.integer)) else causal_rows
     # Chunked to bound memory; the random stream matches drawing each channel's noise at once.
     for channel in range(count):
         for start in range(0, len(levels), chunk):
-            part = levels[start:start + chunk, ..., channel * 96:(channel + 1) * 96]
+            end = min(start + chunk, len(levels))
+            part = levels[start:end, ..., channel * 96:(channel + 1) * 96]
             if rng is not None:
-                part = (part + tilt[start:start + chunk] + rng.normal(0, .7, part.shape)).astype(np.float32)
-            result[start:start + chunk, ..., channel] = normalize(part)[..., 0]
+                part = (part + tilt[start:end] + rng.normal(0, .7, part.shape)).astype(np.float32)
+            if rows_arr is None:
+                result[start:end, ..., channel] = normalize(part)[..., 0]
+            else:
+                chunk_rows = rows_arr[start:end]
+                for k in np.unique(chunk_rows):
+                    idx = np.flatnonzero(chunk_rows == k)
+                    result[start + idx, :k, :, channel] = normalize(part[idx, :k, :])[..., 0]
+                    if k < part.shape[1]:
+                        result[start + idx, k:, :, channel] = -4.0
+            if delta_channel and channel == 0:
+                floored = np.maximum(part, part.max((1, 2), keepdims=True) - 80)
+                pre = floored[:, :8].mean(axis=1, keepdims=True)
+                result[start:end, ..., count] = (np.clip(floored - pre, -20., 40.) / 20.).astype(np.float32)
     return result
 
 
@@ -480,13 +504,27 @@ def chord_error_weights(truth):
 
 
 def build_model(tf, channels=1, outputs=3, widths=(8, 16, 24), asymmetric_chords=False,
-                chord_false_weight=2., chord_miss_three_weight=.85, chord_miss_four_weight=.75):
+                chord_false_weight=2., chord_miss_three_weight=.85, chord_miss_four_weight=.75, *,
+                batch_norm=False, freq_pools=(2, 2, 2), kernel_freq=5, hidden_dense=0,
+                single_false_weight=1.):
     inputs = tf.keras.Input((WINDOW_FRAMES // 2, 96, channels))
     hidden = inputs
-    for filters in widths:
-        hidden = tf.keras.layers.Conv2D(filters, (3, 5), padding='same', activation='relu')(hidden)
-        hidden = tf.keras.layers.MaxPooling2D((2, 2))(hidden)
-    hidden = tf.keras.layers.Dropout(.3)(tf.keras.layers.Flatten()(hidden))
+    for filters, fpool in zip(widths, freq_pools):
+        if batch_norm:
+            hidden = tf.keras.layers.Conv2D(filters, (3, kernel_freq), padding='same', use_bias=False)(hidden)
+            hidden = tf.keras.layers.BatchNormalization()(hidden)
+            hidden = tf.keras.layers.ReLU()(hidden)
+        else:
+            hidden = tf.keras.layers.Conv2D(filters, (3, kernel_freq), padding='same', activation='relu')(hidden)
+        hidden = tf.keras.layers.MaxPooling2D((2, fpool))(hidden)
+    if hidden_dense:
+        # Pool remaining time steps before a small hidden dense head so total params stay device-sized.
+        hidden = tf.keras.layers.AveragePooling2D((hidden.shape[1], 1))(hidden)
+        hidden = tf.keras.layers.Dropout(.3)(tf.keras.layers.Flatten()(hidden))
+        hidden = tf.keras.layers.Dense(hidden_dense, activation='relu')(hidden)
+        hidden = tf.keras.layers.Dropout(.2)(hidden)
+    else:
+        hidden = tf.keras.layers.Dropout(.3)(tf.keras.layers.Flatten()(hidden))
     model = tf.keras.Model(inputs, tf.keras.layers.Dense(outputs)(hidden))
 
     def masked_loss(truth, logits):
@@ -496,7 +534,7 @@ def build_model(tf, channels=1, outputs=3, widths=(8, 16, 24), asymmetric_chords
             cardinality = tf.reduce_sum(tf.cast(truth != 0, logits.dtype), -1, keepdims=True)
             missed = tf.where(cardinality >= 4, chord_miss_four_weight,
                               tf.where(cardinality == 3, chord_miss_three_weight, 1.))
-            false = tf.where(cardinality >= 2, chord_false_weight, 1.)
+            false = tf.where(cardinality >= 2, chord_false_weight, single_false_weight)
             loss *= tf.where(truth > 0, missed, false)
         return tf.reduce_sum(loss * known, -1) / tf.maximum(tf.reduce_sum(known, -1), 1.)
 
@@ -504,39 +542,72 @@ def build_model(tf, channels=1, outputs=3, widths=(8, 16, 24), asymmetric_chords
     return model
 
 
+def streamed_batches(tf, inputs, targets, batch_size):
+    from keras.src.trainers.data_adapters.array_data_adapter import ArrayDataAdapter
+
+    adapter = ArrayDataAdapter(np.arange(len(inputs)), batch_size=batch_size, shuffle=True)
+
+    def gather(indices):
+        features, labels = tf.numpy_function(lambda batch: (inputs[batch], targets[batch]),
+                                            [indices], (tf.as_dtype(inputs.dtype), tf.as_dtype(targets.dtype)))
+        features.set_shape((None, *inputs.shape[1:]))
+        labels.set_shape((None, *targets.shape[1:]))
+        return features, labels
+
+    return (adapter.get_tf_dataset().map(gather)
+            .apply(tf.data.experimental.assert_cardinality(adapter.num_batches)).prefetch(1))
+
+
 def train(tf, train_set, val_set, seed, epochs, widths=(8, 16, 24), asymmetric_chords=False,
-          chord_false_weight=2., chord_miss_three_weight=.85, chord_miss_four_weight=.75):
+          chord_false_weight=2., chord_miss_three_weight=.85, chord_miss_four_weight=.75, *,
+          stream_batches=False, lr_decay=False, delta_channel=False, batch_norm=False,
+          freq_pools=(2, 2, 2), kernel_freq=5, hidden_dense=0, single_false_weight=1.,
+          causal_mask=False):
     tf.keras.backend.clear_session()
     tf.keras.utils.set_random_seed(seed)
-    model = build_model(tf, train_set[0].shape[-1] // 96, train_set[1].shape[-1], widths, asymmetric_chords,
-                        chord_false_weight, chord_miss_three_weight, chord_miss_four_weight)
+    channels = train_set[0].shape[-1] // 96 + (1 if delta_channel else 0)
+    model = build_model(tf, channels, train_set[1].shape[-1], widths, asymmetric_chords,
+                        chord_false_weight, chord_miss_three_weight, chord_miss_four_weight,
+                        batch_norm=batch_norm, freq_pools=freq_pools,
+                        kernel_freq=kernel_freq, hidden_dense=hidden_dense,
+                        single_false_weight=single_false_weight)
     rng = np.random.default_rng(seed)
     best, weights, wait, history = np.inf, None, 0, []
-    inputs, validation = None, (to_input(val_set[0]), val_set[1])
+    val_rows = np.array([CAUSAL_CUTOFFS[i % len(CAUSAL_CUTOFFS)] for i in range(len(val_set[0]))], np.int32) if causal_mask else None
+    inputs, validation = None, (to_input(val_set[0], delta_channel=delta_channel, causal_rows=val_rows), val_set[1])
     for _ in range(epochs):
-        inputs = to_input(train_set[0], rng, out=inputs)
-        result = model.fit(inputs, train_set[1], batch_size=64, epochs=1, verbose=0,
-                           validation_data=validation).history
+        train_rows = rng.choice(CAUSAL_CUTOFFS, size=len(train_set[0]), p=CAUSAL_WEIGHTS) if causal_mask else None
+        inputs = to_input(train_set[0], rng, out=inputs, delta_channel=delta_channel, causal_rows=train_rows)
+        if stream_batches:
+            batches = streamed_batches(tf, inputs, train_set[1], 64)
+            result = model.fit(batches, epochs=1, verbose=0, validation_data=validation).history
+        else:
+            result = model.fit(inputs, train_set[1], batch_size=64, epochs=1, verbose=0,
+                               validation_data=validation).history
         history.append(float(result['val_loss'][0]))
         if history[-1] < best - 1e-4:
             best, weights, wait = history[-1], model.get_weights(), 0
         else:
             wait += 1
+            if lr_decay and wait in (3, 6):
+                model.optimizer.learning_rate.assign(model.optimizer.learning_rate * .5)
             if wait >= 8:
                 break
     model.set_weights(weights)
     return model, len(history), int(np.argmin(history)) + 1
 
 
-def predict_probability(model, audio, onsets, features='v1', post_ms=96):
+def predict_probability(model, audio, onsets, features='v1', post_ms=96, causal_rows=None, pre_ms=96):
     padded = np.concatenate([np.zeros(round(.3 * RATE), np.float32), audio, np.zeros(round(.3 * RATE), np.float32)])
     bands = band_features(padded, features)
-    windows = np.stack([event_window(bands, onset + .3, post_ms=post_ms) for onset in onsets])
-    return 1 / (1 + np.exp(-model(to_input(windows), training=False).numpy()))
+    windows = np.stack([event_window(bands, onset + .3, post_ms=post_ms, pre_ms=pre_ms) for onset in onsets])
+    delta_channel = windows.shape[-1] == 96 and model.input_shape[-1] == 2
+    return 1 / (1 + np.exp(-model(to_input(windows, delta_channel=delta_channel, causal_rows=causal_rows),
+                                  training=False).numpy()))
 
 
-def predict(model, audio, onsets, threshold=.5, features='v1', post_ms=96):
-    return predict_probability(model, audio, onsets, features, post_ms) >= threshold
+def predict(model, audio, onsets, threshold=.5, features='v1', post_ms=96, pre_ms=96):
+    return predict_probability(model, audio, onsets, features, post_ms, pre_ms=pre_ms) >= threshold
 
 
 def names(row):

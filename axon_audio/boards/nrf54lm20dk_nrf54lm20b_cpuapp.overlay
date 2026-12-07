@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
+#include <zephyr/dt-bindings/usb/audio.h>
+
 &axon {
 	status = "okay";
 };
@@ -22,4 +24,55 @@ i2s_rx: &tdm {
 	status = "okay";
 	pinctrl-0 = <&tdm_default_alt>;
 	pinctrl-names = "default";
+};
+
+/ {
+        usb_midi: usb_midi {
+                compatible = "zephyr,midi2-device";
+                status = "okay";
+                #address-cells = <1>;
+                #size-cells = <1>;
+                label = "Axon Guitar MIDI";
+
+                midi_out@0 {
+                        reg = <0 1>;
+                        protocol = "midi1-up-to-128b";
+                        label = "Guitar MIDI";
+                };
+        };
+
+        uac2_mic: usb_audio2 {
+                compatible = "zephyr,uac2";
+                status = "okay";
+                full-speed;
+                audio-function = <AUDIO_FUNCTION_MICROPHONE>;
+
+                uac_aclk: aclk {
+                        compatible = "zephyr,uac2-clock-source";
+                        clock-type = "internal-fixed";
+                        frequency-control = "read-only";
+                        sampling-frequencies = <16000>;
+                };
+
+                mic_input: microphone {
+                        compatible = "zephyr,uac2-input-terminal";
+                        clock-source = <&uac_aclk>;
+                        terminal-type = <INPUT_TERMINAL_MICROPHONE>;
+                        front-left;
+                };
+
+                in_terminal: in_terminal {
+                        compatible = "zephyr,uac2-output-terminal";
+                        data-source = <&mic_input>;
+                        clock-source = <&uac_aclk>;
+                        terminal-type = <USB_TERMINAL_STREAMING>;
+                };
+
+                as_iso_in: in_interface {
+                        compatible = "zephyr,uac2-audio-streaming";
+                        linked-terminal = <&in_terminal>;
+                        subslot-size = <2>;
+                        bit-resolution = <16>;
+                };
+        };
 };

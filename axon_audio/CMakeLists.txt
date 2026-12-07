@@ -18,6 +18,8 @@ target_sources(app PRIVATE
 )
 if(CONFIG_GUITAR_EVENT_PITCH)
     target_sources(app PRIVATE src/event_pitch.c src/pitch_frontend.c)
+    target_sources_ifdef(CONFIG_GUITAR_USB_MIDI app PRIVATE src/usb_midi.c)
+    target_sources_ifdef(CONFIG_GUITAR_USB_AUDIO app PRIVATE src/usb_audio.c)
     target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 else()
     target_sources(app PRIVATE src/main.c src/fft_chroma.c)

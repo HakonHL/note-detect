@@ -20,6 +20,7 @@ from scipy.signal import butter, resample_poly, sosfilt
 from event_midi_prototype import event_features
 from onset_grouping_benchmark import pair
 from prepare_onset_training_data import audio_window
+from preview_negative_onsets import load_source
 from simulate_device_onsets import HOP_S, frame_scores, load_frontend, proposals
 from stream_onset_experiments import RATE, bright, causal_level, decaying_peak, load, merge, rise_candidates
 from train_acd_events import band_features, event_window, predict_probability, to_input
@@ -152,12 +153,28 @@ def render(path_stem, notes, duration, guitar):
     sf.write(f'{path_stem}_midi_only.wav', stereo[:, 1], RATE, subtype='PCM_24')
 
 
+def dedup(notes, window_s):
+    """Drop pitch classes played within window_s; onsets left with only duplicates are dropped (no tick)."""
+    last_played, result, dropped = {}, [], 0
+    for onset, classes in notes:
+        fresh = [pitch for pitch in classes if onset - last_played.get(pitch, -1e9) > window_s]
+        dropped += len(classes) - len(fresh)
+        if classes and not fresh:
+            continue
+        for pitch in fresh:
+            last_played[pitch] = onset
+        result.append((onset, fresh))
+    return result, dropped
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('inputs', type=Path, nargs='+')
+    parser.add_argument('inputs', nargs='+', help='Audio paths or archive.zip!member source ids')
     parser.add_argument('--sdk', type=Path, default=Path('/home/heykon/ncs/v3.3.0'))
     parser.add_argument('--out', type=Path, default=Path('artifacts/riff_midi_20261116'))
     parser.add_argument('--int8', action='store_true', help='Use the device int8 pitch model (improved pipeline only)')
+    parser.add_argument('--dedup-ms', type=float, default=0.,
+                        help='Also render a version where a pitch class played within this window is not re-triggered')
     args = parser.parse_args()
     if args.out.exists():
         raise ValueError(f'Refusing to overwrite {args.out}')
@@ -179,9 +196,14 @@ def main():
         print('held-out pitch check:', json.dumps(report['pitch_check_heldout']), flush=True)
     with tempfile.TemporaryDirectory(prefix='riff-frontend-') as temporary:
         library = load_frontend(args.sdk, temporary)
-        for path in args.inputs:
-            stereo, rate = sf.read(path, always_2d=True, dtype='float32')
-            audio = resample_poly(stereo.mean(axis=1), RATE, rate).astype(np.float32)
+        for source in args.inputs:
+            if '!' in source:
+                mono, rate, _ = load_source(source)
+                stem_name = Path(source.split('!', 1)[1]).stem
+            else:
+                stereo, rate = sf.read(source, always_2d=True, dtype='float32')
+                mono, stem_name = stereo.mean(axis=1), Path(source).stem
+            audio = resample_poly(mono, RATE, rate).astype(np.float32)
             pcm = np.clip(np.rint(audio * 32768), -32768, 32767).astype(np.int16)
             audio = pcm.astype(np.float32) / 32768
             flux, audible = frame_scores(library, pcm)
@@ -206,17 +228,24 @@ def main():
                     float_sets = predict_probability(pitch_model, audio, onsets, pitch_scores['features'],
                                                      pitch_scores['post_ms']) >= pitch_threshold
                     summary['float_int8_identical_sets'] = round(float(np.mean(np.all(float_sets == probability, 1))), 4)
-                stem = args.out / f'{path.stem}_{name}{"_int8" if int8 else ""}'
-                render(stem, notes, duration, audio)
-                with open(f'{stem}_events.csv', 'w', newline='') as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(['onset_s', 'pitch_classes'])
-                    writer.writerows([(round(onset, 3), ' '.join(NAMES[i] for i in classes) or '-')
-                                      for onset, classes in notes])
+                variants = {'': notes}
+                if args.dedup_ms:
+                    deduped, dropped = dedup(notes, args.dedup_ms / 1000)
+                    variants[f'_dedup{args.dedup_ms:g}ms'] = deduped
+                    summary[f'dedup{args.dedup_ms:g}ms_dropped_notes'] = dropped
+                    summary[f'dedup{args.dedup_ms:g}ms_dropped_onsets'] = len(notes) - len(deduped)
+                for suffix, variant in variants.items():
+                    stem = args.out / f'{stem_name}_{name}{"_int8" if int8 else ""}{suffix}'
+                    render(stem, variant, duration, audio)
+                    with open(f'{stem}_events.csv', 'w', newline='') as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(['onset_s', 'pitch_classes'])
+                        writer.writerows([(round(onset, 3), ' '.join(NAMES[i] for i in classes) or '-')
+                                          for onset, classes in variant])
                 summary[name] = {'onsets': len(notes), 'silent_onsets': sum(not classes for _, classes in notes),
                                  'notes': sum(len(classes) for _, classes in notes)}
-            report['riffs'][path.name] = {'duration_s': round(duration, 2), **summary}
-            print(path.name, report['riffs'][path.name], flush=True)
+            report['riffs'][stem_name] = {'duration_s': round(duration, 2), **summary}
+            print(stem_name, report['riffs'][stem_name], flush=True)
     report['limitations'] = ('Pitch classes only, fixed octave C3-B3, fixed 0.4 s notes, no velocity or note-off from '
                              'audio. Onsets with no pitch above threshold play a 25 ms C6 tick. Test riffs are ~7 dB '
                              'louder than the standard gain setting and peak at 0 dBFS. Onset threshold chosen on '
